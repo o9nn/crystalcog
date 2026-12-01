@@ -1176,32 +1176,26 @@ module URE
       names.empty? ? goal.to_s : Unifier.resolve(goal, names.transform_values { |name| AtomSpace::VariableNode.new(name).as(AtomSpace::Atom) }).to_s
     end
 
-    # Advanced backward chaining with BIT construction
+    # Compatibility wrapper over the proof search. Only atoms that prove the
+    # target are results; a premise encountered on the way is not a proof of
+    # the target. In particular, a failed search must not fall back to a tree
+    # that inserts invented premises into the AtomSpace.
     def do_chain(target : AtomSpace::Atom) : Array(AtomSpace::Atom)
-      # Rules that declare patterns, modus ponens and the conjunction rule
-      # can prove the target outright; what they conclude is then in the AtomSpace for the
-      # search below.
-      prove(target) if @rules.any? { |rule| rule.premise_patterns || rule.is_a?(ModusPonensRule) || rule.is_a?(ConjunctionRule) }
+      results = prove(target).map(&.[0]).uniq(&.handle)
 
-      # A goal without variables that is in the AtomSpace is the stored
-      # atom. A goal built beside it is a different atom with the same
-      # content, and the tree below would search for what is already
-      # there until it ran out of iterations.
+      # Retain a BIT summary for compatibility, using canonical stored atoms.
+      # Proof exploration is bounded by prove's depth and expansion budget.
       if Unifier.ground?(target)
         target = RuleMatcher.canonical(target, @atomspace) || target
       end
 
       @root_bit = BITNode.new(target, 0)
+      @root_bit.not_nil!.results = results
+      @root_bit.not_nil!.exhausted = true
       @inference_tree = [@root_bit.not_nil!]
       @current_iteration = 0
 
-      while !termination_criteria_met?
-        expand_inference_tree
-        fulfill_best_nodes
-        @current_iteration += 1
-      end
-
-      collect_results
+      results
     end
 
     # Simpler backward query for compatibility
