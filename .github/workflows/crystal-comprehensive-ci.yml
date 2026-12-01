@@ -10,6 +10,9 @@ on:
       - 'src/**'
       - 'spec/**'
       - 'shard.yml'
+      - 'shard.lock'
+      - 'Makefile'
+      - 'build_all_components.sh'
       - '.github/workflows/crystal-comprehensive-ci.yml'
   pull_request:
     branches:
@@ -20,6 +23,9 @@ on:
       - 'src/**'
       - 'spec/**'
       - 'shard.yml'
+      - 'shard.lock'
+      - 'Makefile'
+      - 'build_all_components.sh'
       - '.github/workflows/crystal-comprehensive-ci.yml'
   schedule:
     # Run nightly tests at 2 AM UTC
@@ -48,7 +54,7 @@ permissions:
 # Trace every command so CI logs show exactly what ran and what it printed.
 defaults:
   run:
-    shell: bash -ex {0}
+    shell: bash --noprofile --norc -x -eo pipefail {0}
 
 jobs:
   # Test Matrix: Multiple Crystal versions and platforms
@@ -107,10 +113,8 @@ jobs:
 #        echo "PKG_CONFIG_PATH=/opt/homebrew/opt/openssl/lib/pkgconfig:$PKG_CONFIG_PATH" >> $GITHUB_ENV
 
     - name: Install dependencies
-      # Note: Using 'shards install --verbose' (not --production) to ensure shard.lock is respected.
-      # The --production flag was causing "E: Missing shard.lock" errors because it requires
-      # a lock file but is more strict. Using 'shards install --verbose' works with shard.lock when present.
-      run: shards install --verbose
+      # Frozen installation rejects dependency drift from the committed lockfile.
+      run: shards install --frozen --verbose
       continue-on-error: false
 
     - name: Verify Crystal installation
@@ -136,43 +140,7 @@ jobs:
 
     - name: Build all components
       run: |
-        echo "Building all Crystal components..."
-        echo "=================================="
-        
-        mkdir -p bin
-        
-        # Core libraries
-        echo ""
-        echo "Core Libraries:"
-        echo "---------------"
-        
-        crystal build --verbose --stats --error-trace src/cogutil/cogutil.cr -o bin/cogutil || echo "⚠️  cogutil skipped"
-        crystal build --verbose --stats --error-trace src/atomspace/atomspace.cr -o bin/atomspace || echo "⚠️  atomspace skipped"
-        crystal build --verbose --stats --error-trace src/opencog/opencog.cr -o bin/opencog || echo "⚠️  opencog skipped"
-        crystal build --verbose --stats --error-trace src/pln/pln.cr -o bin/pln || echo "⚠️  pln skipped"
-        crystal build --verbose --stats --error-trace src/ure/ure.cr -o bin/ure || echo "⚠️  ure skipped"
-        
-        # Main executables
-        echo ""
-        echo "Main Executables:"
-        echo "-----------------"
-        
-        crystal build --verbose --stats --error-trace src/atomspace/atomspace_main.cr -o bin/atomspace_main || echo "⚠️  atomspace_main skipped"
-        crystal build --verbose --stats --error-trace src/bin/cogserver.cr -o bin/cogserver || echo "⚠️  cogserver skipped"
-        crystal build --verbose --stats --error-trace src/attention/attention_main.cr -o bin/attention || echo "⚠️  attention skipped"
-        crystal build --verbose --stats --error-trace src/pattern_matching/pattern_matching_main.cr -o bin/pattern_matching || echo "⚠️  pattern_matching skipped"
-        crystal build --verbose --stats --error-trace src/pattern_mining/pattern_mining_main.cr -o bin/pattern_mining || echo "⚠️  pattern_mining skipped"
-        crystal build --verbose --stats --error-trace src/nlp/nlp_main.cr -o bin/nlp || echo "⚠️  nlp skipped"
-        crystal build --verbose --stats --error-trace src/moses/moses_main.cr -o bin/moses || echo "⚠️  moses skipped"
-        crystal build --verbose --stats --error-trace src/learning/learning_main.cr -o bin/learning || echo "⚠️  learning skipped"
-        crystal build --verbose --stats --error-trace src/ml/ml_main.cr -o bin/ml || echo "⚠️  ml skipped"
-        
-        echo ""
-        echo "Build Summary:"
-        echo "=============="
-        ls -lh bin/
-        echo ""
-        echo "Total components built: $(ls -1 bin/ 2>/dev/null | wc -l)"
+        ./build_all_components.sh
 
     - name: Run unit tests
       run: |
@@ -198,8 +166,8 @@ jobs:
           fi
         done
         echo "=== Summary: $passed passed, $failed failed ===" | tee -a unit-test.log
-        if [ -n "$core_failed" ]; then
-          echo "FATAL: Core spec failures in:$core_failed" | tee -a unit-test.log
+        if [ "$failed" -ne 0 ]; then
+          echo "FATAL: $failed spec directories failed. Core failures:$core_failed" | tee -a unit-test.log
           exit 1
         fi
 
@@ -262,7 +230,7 @@ jobs:
         crystal: 1.20.1
 
     - name: Install dependencies
-      run: shards install --verbose
+      run: shards install --frozen --verbose
 
     - name: Create benchmark script
       run: |
@@ -337,7 +305,7 @@ jobs:
         crystal: 1.20.1
 
     - name: Install dependencies
-      run: shards install --verbose
+      run: shards install --frozen --verbose
 
     - name: Generate coverage report
       run: |
