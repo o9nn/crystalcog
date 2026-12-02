@@ -14,6 +14,7 @@ require "./atom"
 require "./truthvalue"
 require "./scheme_storage_parser"
 require "./atom_wire"
+require "./storage_graph"
 require "../cogutil/cogutil"
 require "../rocksdb"
 
@@ -768,38 +769,13 @@ module AtomSpace
     end
 
     def fetch_atom(handle : Handle) : Atom?
-      return nil unless @connected || !@db
+      return nil unless @connected && @db
 
       begin
-        db = @db.not_nil!
-
-        # Get atom data
-        db.query("SELECT type, name, truth_strength, truth_confidence FROM atoms WHERE handle = ?", handle.to_s) do |rs|
-          if rs.move_next
-            type = AtomType.parse(rs.read(String))
-            name = rs.read(String)
-            strength = rs.read(Float64)
-            confidence = rs.read(Float64)
-            tv = SimpleTruthValue.new(strength, confidence)
-
-            if type.node?
-              return Node.new(type, name, tv)
-            else
-              # Get outgoing atoms for links
-              outgoing = [] of Atom
-              db.query("SELECT target_handle FROM outgoing WHERE link_handle = ? ORDER BY position", handle.to_s) do |out_rs|
-                while out_rs.move_next
-                  target_handle = Handle.new(out_rs.read(String))
-                  target_atom = fetch_atom(target_handle)
-                  outgoing << target_atom if target_atom
-                end
-              end
-              return Link.new(type, outgoing, tv)
-            end
-          end
+        records = @db.not_nil!.transaction do |tx|
+          StorageGraph.collect(handle) { |child| SQLStorageRecords.read_one(tx.connection, child, "?") }
         end
-
-        nil
+        StorageGraph.reconstruct(records.not_nil!)[handle]
       rescue ex
         log_error("Failed to fetch atom from SQLite: #{ex.message}")
         nil
@@ -916,25 +892,12 @@ module AtomSpace
     end
 
     def load_atomspace(atomspace : AtomSpace) : Bool
-      return false unless @connected || !@db
+      return false unless @connected && @db
 
       begin
-        db = @db.not_nil!
-        count = 0
-
-        # Load all atoms (nodes first, then links)
-        db.query("SELECT handle FROM atoms ORDER BY CASE WHEN name = '' THEN 1 ELSE 0 END") do |rs|
-          while rs.move_next
-            handle = Handle.new(rs.read(String))
-            atom = fetch_atom(handle)
-            if atom
-              atomspace.add_atom(atom)
-              count += 1
-            end
-          end
-        end
-
-        log_info("Loaded #{count} atoms from SQLite: #{@db_path}")
+        records = @db.not_nil!.transaction { |tx| SQLStorageRecords.read_all(tx.connection) }
+        StorageGraph.reconstruct(records.not_nil!, atomspace)
+        log_info("Loaded #{records.not_nil!.size} atoms from SQLite: #{@db_path}")
         true
       rescue ex
         log_error("Failed to load AtomSpace from SQLite: #{ex.message}")
@@ -1348,44 +1311,14 @@ module AtomSpace
     end
 
     def fetch_atom(handle : Handle) : Atom?
-      return nil unless @connected || !@db
+      return nil unless @connected && @db
 
       begin
-        db = @db.not_nil!
-
-        # Fetch atom basic info
-        db.query(
-          "SELECT type, name, truth_strength, truth_confidence FROM atoms WHERE handle = $1",
-          handle.to_s
-        ) do |rs|
-          if rs.move_next
-            type = AtomType.parse(rs.read(String))
-            name = rs.read(String)
-            strength = rs.read(Float64)
-            confidence = rs.read(Float64)
-            tv = SimpleTruthValue.new(strength, confidence)
-
-            if type.node?
-              return Node.new(type, name, tv)
-            else
-              # Fetch outgoing atoms for links
-              outgoing = [] of Atom
-              db.query(
-                "SELECT target_handle FROM outgoing WHERE link_handle = $1 ORDER BY position",
-                handle.to_s
-              ) do |out_rs|
-                while out_rs.move_next
-                  target_handle = Handle.new(out_rs.read(String))
-                  target_atom = fetch_atom(target_handle)
-                  outgoing << target_atom if target_atom
-                end
-              end
-              return Link.new(type, outgoing, tv)
-            end
-          end
+        records = @db.not_nil!.transaction do |tx|
+          tx.connection.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+          StorageGraph.collect(handle) { |child| SQLStorageRecords.read_one(tx.connection, child, "$1") }
         end
-
-        nil
+        StorageGraph.reconstruct(records.not_nil!)[handle]
       rescue ex
         log_error("Failed to fetch atom from PostgreSQL: #{ex.message}")
         nil
@@ -1504,25 +1437,15 @@ module AtomSpace
     end
 
     def load_atomspace(atomspace : AtomSpace) : Bool
-      return false unless @connected || !@db
+      return false unless @connected && @db
 
       begin
-        db = @db.not_nil!
-        count = 0
-
-        # Load all atoms (nodes first, then links)
-        db.query("SELECT handle FROM atoms ORDER BY CASE WHEN name = '' THEN 1 ELSE 0 END") do |rs|
-          while rs.move_next
-            handle = Handle.new(rs.read(String))
-            atom = fetch_atom(handle)
-            if atom
-              atomspace.add_atom(atom)
-              count += 1
-            end
-          end
+        records = @db.not_nil!.transaction do |tx|
+          tx.connection.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+          SQLStorageRecords.read_all(tx.connection)
         end
-
-        log_info("Loaded #{count} atoms from PostgreSQL: #{@connection_string}")
+        StorageGraph.reconstruct(records.not_nil!, atomspace)
+        log_info("Loaded #{records.not_nil!.size} atoms from PostgreSQL: #{@connection_string}")
         true
       rescue ex
         log_error("Failed to load AtomSpace from PostgreSQL: #{ex.message}")
@@ -1721,34 +1644,16 @@ module AtomSpace
     end
 
     def fetch_atom(handle : Handle) : Atom?
-      return nil unless @connected || !@db
+      return nil unless @connected && @db
 
       begin
         db = @db.not_nil!
-
-        # Fetch atom data
-        json_data = db.get("atom:#{handle}")
-        return nil unless json_data
-
-        data = JSON.parse(json_data)
-        type = AtomType.parse(data["type"].as_s)
-        strength = data["truth_strength"].as_f
-        confidence = data["truth_confidence"].as_f
-        tv = SimpleTruthValue.new(strength, confidence)
-
-        if type.node?
-          name = data["name"].as_s
-          return Node.new(type, name, tv)
-        else
-          # Reconstruct outgoing atoms for links
-          outgoing_handles = data["outgoing"].as_a.map { |h| Handle.new(h.as_s) }
-          outgoing = [] of Atom
-          outgoing_handles.each do |h|
-            atom = fetch_atom(h)
-            outgoing << atom if atom
+        records = StorageGraph.collect(handle) do |child|
+          if json = db.get("atom:#{child}")
+            stored_record(child, json)
           end
-          return Link.new(type, outgoing, tv)
         end
+        StorageGraph.reconstruct(records)[handle]
       rescue ex
         log_error("Failed to fetch atom from RocksDB: #{ex.message}")
         nil
@@ -1804,75 +1709,40 @@ module AtomSpace
     end
 
     def load_atomspace(atomspace : AtomSpace) : Bool
-      return false unless @connected || !@db
+      return false unless @connected && @db
 
       begin
-        db = @db.not_nil!
-        count = 0
-        handle_mapping = {} of Handle => Atom
-
-        # First pass: Load all nodes (no recursion risk)
-        node_handles = [] of Handle
-        link_data = {} of Handle => JSON::Any
-
-        db.each_key do |key|
-          if key.starts_with?("atom:")
-            handle_str = key[5..] # Remove "atom:" prefix
-            handle = Handle.new(handle_str)
-
-            json_data = db.get(key)
-            next unless json_data
-
-            data = JSON.parse(json_data)
-            type = AtomType.parse(data["type"].as_s)
-
-            if type.node?
-              # Load nodes immediately and create handle mapping
-              strength = data["truth_strength"].as_f
-              confidence = data["truth_confidence"].as_f
-              tv = SimpleTruthValue.new(strength, confidence)
-              name = data["name"].as_s
-
-              node = Node.new(type, name, tv)
-              new_atom = atomspace.add_atom(node)
-              handle_mapping[handle] = new_atom
-              count += 1
-            else
-              # Store link data for second pass
-              link_data[handle] = data
-            end
-          end
+        # The binding's iterator does not ensure cleanup when a block raises.
+        # Collect its snapshot first, then parse/validate after it is closed.
+        entries = [] of Tuple(String, String)
+        @db.not_nil!.each do |key, json|
+          entries << {key, json} if key.starts_with?("atom:")
         end
-
-        # Second pass: Load all links using handle mapping
-        link_data.each do |original_handle, data|
-          type = AtomType.parse(data["type"].as_s)
-          strength = data["truth_strength"].as_f
-          confidence = data["truth_confidence"].as_f
-          tv = SimpleTruthValue.new(strength, confidence)
-
-          # Build outgoing array using handle mapping
-          outgoing_handles = data["outgoing"].as_a.map { |h| Handle.new(h.as_s) }
-          outgoing = [] of Atom
-
-          outgoing_handles.each do |old_handle|
-            # Use handle mapping to find the new atom
-            mapped_atom = handle_mapping[old_handle]?
-            outgoing << mapped_atom if mapped_atom
-          end
-
-          link = Link.new(type, outgoing, tv)
-          new_link = atomspace.add_atom(link)
-          handle_mapping[original_handle] = new_link
-          count += 1
+        records = {} of Handle => StoredAtomRecord
+        entries.each do |key, json|
+          handle = Handle.new(key[5..])
+          raise ArgumentError.new("Duplicate stored handle #{handle}") if records.has_key?(handle)
+          records[handle] = stored_record(handle, json)
         end
-
-        log_info("Loaded #{count} atoms from RocksDB: #{@db_path}")
+        StorageGraph.reconstruct(records, atomspace)
+        log_info("Loaded #{records.size} atoms from RocksDB: #{@db_path}")
         true
       rescue ex
         log_error("Failed to load AtomSpace from RocksDB: #{ex.message}")
         false
       end
+    end
+
+    private def stored_record(handle : Handle, json : String) : StoredAtomRecord
+      data = JSON.parse(json)
+      unless Handle.new(data["handle"].as_s) == handle
+        raise ArgumentError.new("Stored handle does not match RocksDB key #{handle}")
+      end
+      StoredAtomRecord.new(
+        AtomType.parse(data["type"].as_s), data["name"].as_s,
+        SimpleTruthValue.new(data["truth_strength"].as_f, data["truth_confidence"].as_f),
+        data["outgoing"].as_a.map { |child| Handle.new(child.as_s) }
+      )
     end
 
     def get_stats : Hash(String, String | Int32 | Int64)
