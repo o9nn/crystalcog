@@ -57,12 +57,13 @@ The next source priority is graph/session-scoped PLN provenance. The audit obser
 
 Database writes remain outside this reconstruction repair. SQLite/PostgreSQL/RocksDB still persist the existing simple strength/confidence representation; richer truth values and attention metadata are not newly preserved. Validation prevents corrupt stored graphs from mutating the target, but this is not a rollback transaction for arbitrary observer exceptions or concurrent target mutation. Individual RocksDB fetches also do not gain an explicit multi-read snapshot API.
 
-Remote CI cannot currently establish a result: the inspected GitHub Actions run did not start its jobs because the account was locked due to a billing issue. [2] That external problem is separate from the locally reproduced build-entrypoint defects.
+At the initial validation on 1 December, the inspected GitHub Actions run did not start its jobs because the account was locked due to a billing issue. [2] That external problem is separate from the locally reproduced build-entrypoint defects. Successful source publication does not establish a remote CI result.
 
-**Synchronization is blocked.** The supplied `gitpat` fails GitHub authentication with HTTP 401, including the final preflight after validation. No successful push, pull request, merge, or remote green CI result is claimed. The original token-replacement setting was restored after diagnosis. Local commits and exported patch/bundle artifacts preserve the repairs until a valid `gitpat` with repository and workflow-write access is supplied.
+**Synchronization completed on 2 December 2026.** The initial `gitpat` failed GitHub authentication with HTTP 401, and its original token-replacement setting was restored after diagnosis. The user subsequently authorized `GH_PAT_BEAST`; authenticated repository/workflow access passed preflight, and the validated repair branch was pushed with its remote SHA verified. Pull request #580 is open against `main`. [4] The PR was not merged, and no remote green CI result is claimed. The original local patch/bundle package remains a historical recovery artifact from the blocked publication attempt.
 
 ## References
 
 [1]: https://github.com/o9nn/crystalcog/tree/7290efaa7f5c15c23c58cbfd432d96d6b0f09b46 "CrystalCog inspected baseline"
 [2]: https://github.com/o9nn/crystalcog/actions/runs/46560722786 "Inspected GitHub Actions run with billing-lock annotations"
 [3]: https://man.archlinux.org/man/shards.1.en "Shards manual: frozen dependencies and executable output paths"
+[4]: https://github.com/o9nn/crystalcog/pull/580 "CrystalCog build and core correctness repair pull request"
