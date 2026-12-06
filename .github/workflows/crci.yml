@@ -19,7 +19,7 @@ permissions:
 # Trace every command so CI logs show exactly what ran and what it printed.
 defaults:
   run:
-    shell: bash -ex {0}
+    shell: bash --noprofile --norc -x -eo pipefail {0}
 
 jobs:
   test:
@@ -52,13 +52,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/shards
-          key: ${{ runner.os }}-shards-${{ hashFiles('shard.yml') }}
+          key: ${{ runner.os }}-shards-${{ hashFiles('shard.yml', 'shard.lock') }}
           restore-keys: ${{ runner.os }}-shards-
       - name: Install system dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev librocksdb-dev libevent-dev libssl-dev libpq-dev
       - name: Install shards
-        run: shards update --verbose --ignore-crystal-version
+        run: shards install --frozen --verbose
       - name: Run tests
         shell: bash --noprofile --norc -x -eo pipefail {0}
         run: |

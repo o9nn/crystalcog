@@ -8,6 +8,10 @@ on:
       - 'src/**'
       - 'spec/**'
       - 'shard.yml'
+      - 'shard.lock'
+      - 'Makefile'
+      - 'build_all_components.sh'
+      - 'scripts/validation/test_crystal_*'
       - '.github/workflows/crystal-build.yml'
   pull_request:
     branches:
@@ -16,6 +20,10 @@ on:
       - 'src/**'
       - 'spec/**'
       - 'shard.yml'
+      - 'shard.lock'
+      - 'Makefile'
+      - 'build_all_components.sh'
+      - 'scripts/validation/test_crystal_*'
       - '.github/workflows/crystal-build.yml'
   workflow_dispatch:
     inputs:
@@ -36,7 +44,7 @@ permissions:
 # Trace every command so CI logs show exactly what ran and what it printed.
 defaults:
   run:
-    shell: bash -ex {0}
+    shell: bash --noprofile --norc -x -eo pipefail {0}
 
 jobs:
   crystal-build:
@@ -64,7 +72,7 @@ jobs:
       id: install_deps
       run: |
         echo "Installing Crystal dependencies..."
-        shards install --verbose 2>&1 | tee install.log
+        shards install --frozen --verbose 2>&1 | tee install.log
       continue-on-error: true
 
     - name: Check dependency installation
@@ -337,31 +345,17 @@ jobs:
             labels: ['bug', 'crystal-build', 'test-failure', 'automated']
           });
 
+          core.setFailed('Crystal tests failed');
+
     - name: Build additional targets
       if: steps.build.outcome == 'success'
       run: |
-        echo "Building additional Crystal targets..."
-        
-        # Create bin directory for build outputs
-        mkdir -p bin
-        
-        # Build cogutil library
-        if [ -f "src/cogutil/cogutil.cr" ]; then
-          echo "Building cogutil..."
-          crystal build --verbose --stats src/cogutil/cogutil.cr -o bin/cogutil || echo "cogutil build failed"
-        fi
-        
-        # Build atomspace library
-        if [ -f "src/atomspace/atomspace.cr" ]; then
-          echo "Building atomspace..."
-          crystal build --verbose --stats src/atomspace/atomspace.cr -o bin/atomspace || echo "atomspace build failed"
-        fi
-        
-        # Build opencog library
-        if [ -f "src/opencog/opencog.cr" ]; then
-          echo "Building opencog..."
-          crystal build --verbose --stats src/opencog/opencog.cr -o bin/opencog || echo "opencog build failed"
-        fi
+        ./build_all_components.sh
+
+    - name: Validate build and CI failure propagation
+      run: |
+        bash scripts/validation/test_crystal_build_entrypoints.sh
+        bash scripts/validation/test_crystal_ci_contract.sh
 
     - name: Run basic functionality tests
       if: steps.build.outcome == 'success'

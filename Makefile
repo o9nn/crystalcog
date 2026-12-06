@@ -1,11 +1,18 @@
-# OpenCog Central Monorepo Makefile
-# This Makefile provides convenient targets for building and managing the monorepo
+# CrystalCog Makefile
+# Crystal-native builds; agent and production helpers remain separate.
 
 # Configuration
 BUILD_TYPE ?= Release
 JOBS ?= $(shell nproc)
 INSTALL_PREFIX ?= /usr/local
-BUILD_DIR ?= build
+BUILD_DIR ?= bin
+DESTDIR ?=
+DOC_DIR ?= docs/api
+CRYSTAL ?= crystal
+SHARDS ?= shards
+BUILD_FLAGS ?=
+CRYSTAL_BUILD_FLAGS = --error-trace $(if $(filter Release RelWithDebInfo,$(BUILD_TYPE)),--release,) $(if $(filter Debug RelWithDebInfo,$(BUILD_TYPE)),--debug,) $(BUILD_FLAGS)
+SHARD_COMPONENT = $(if $(filter $*,cogutil atomspace opencog pln ure moses attention learning ml ai_integration),$*_bin,$*)
 SKIP_TESTS ?= false
 SKIP_INSTALL ?= false
 CLEAN_BUILD ?= false
@@ -24,7 +31,7 @@ all: build
 # Help target
 .PHONY: help
 help:
-	@echo "OpenCog Central Monorepo Makefile"
+	@echo "CrystalCog Makefile"
 	@echo ""
 	@echo "Available targets:"
 	@echo "  all              - Build all components (default)"
@@ -80,7 +87,7 @@ help:
 	@echo "  BUILD_TYPE       - Build type (Debug, Release, RelWithDebInfo) [default: Release]"
 	@echo "  JOBS             - Number of parallel jobs [default: \$(nproc)]"
 	@echo "  INSTALL_PREFIX   - Installation prefix [default: /usr/local]"
-	@echo "  BUILD_DIR        - Build directory [default: build]"
+	@echo "  BUILD_DIR        - Crystal executable directory [default: bin]"
 	@echo "  SKIP_TESTS       - Skip tests (true/false) [default: false]"
 	@echo "  SKIP_INSTALL     - Skip installation (true/false) [default: false]"
 	@echo "  CLEAN_BUILD      - Clean build directory (true/false) [default: false]"
@@ -98,7 +105,7 @@ help:
 .PHONY: setup
 setup:
 	@echo "$(BLUE)[INFO]$(NC) Setting up dependencies..."
-	@./scripts/build-monorepo.sh --setup-only
+	@$(SHARDS) install --frozen
 
 # Setup development environment
 .PHONY: dev-env
@@ -106,48 +113,38 @@ dev-env:
 	@echo "$(BLUE)[INFO]$(NC) Setting up development environment..."
 	@./scripts/build-monorepo.sh --dev-env
 
-# Configure CMake
+# Install the locked Crystal dependencies
 .PHONY: configure
 configure:
-	@echo "$(BLUE)[INFO]$(NC) Configuring CMake..."
-	@mkdir -p $(BUILD_DIR)
-	@cd $(BUILD_DIR) && cmake .. \
-		-DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
-		-DCMAKE_INSTALL_PREFIX=$(INSTALL_PREFIX) \
-		-DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-		-DBUILD_SHARED_LIBS=ON \
-		-DCMAKE_CXX_STANDARD=17 \
-		-DCMAKE_CXX_STANDARD_REQUIRED=ON
+	@echo "$(BLUE)[INFO]$(NC) Installing locked Crystal dependencies..."
+	@$(SHARDS) install --frozen
 
 # Build all components
 .PHONY: build
 build: configure
 	@echo "$(BLUE)[INFO]$(NC) Building all components..."
-	@cd $(BUILD_DIR) && make -j$(JOBS)
+	@SHARDS_BIN_PATH="$(BUILD_DIR)" $(SHARDS) build --frozen $(CRYSTAL_BUILD_FLAGS)
 	@echo "$(GREEN)[SUCCESS]$(NC) Build complete"
 
 # Build core components only
 .PHONY: core
 core: configure
 	@echo "$(BLUE)[INFO]$(NC) Building core components..."
-	@cd $(BUILD_DIR) && make cogutil atomspace attention ure pln link-grammar cogserver -j$(JOBS)
+	@SHARDS_BIN_PATH="$(BUILD_DIR)" $(SHARDS) build cogutil_bin atomspace_bin attention_bin ure_bin pln_bin cogserver --frozen $(CRYSTAL_BUILD_FLAGS)
 	@echo "$(GREEN)[SUCCESS]$(NC) Core build complete"
 
 # Build extended components
 .PHONY: extended
-extended: core
-	@echo "$(BLUE)[INFO]$(NC) Building extended components..."
-	@cd $(BUILD_DIR) && make -j$(JOBS)
-	@echo "$(GREEN)[SUCCESS]$(NC) Extended build complete"
+extended: build
 
 # Run tests
 .PHONY: test
-test: build
+test: configure
 ifeq ($(SKIP_TESTS),true)
 	@echo "$(YELLOW)[WARNING]$(NC) Skipping tests as requested"
 else
 	@echo "$(BLUE)[INFO]$(NC) Running tests..."
-	@cd $(BUILD_DIR) && ctest --output-on-failure -j$(JOBS)
+	@$(CRYSTAL) spec --error-trace
 	@echo "$(GREEN)[SUCCESS]$(NC) Tests complete"
 endif
 
@@ -158,16 +155,20 @@ ifeq ($(SKIP_INSTALL),true)
 	@echo "$(YELLOW)[WARNING]$(NC) Skipping installation as requested"
 else
 	@echo "$(BLUE)[INFO]$(NC) Installing components..."
-	@cd $(BUILD_DIR) && make install
+	@set -eu; \
+		targets=$$($(CRYSTAL) eval 'require "yaml"; YAML.parse(File.read("shard.yml"))["targets"].as_h.each_key { |name| puts name.as_s }'); \
+		test -n "$$targets"; \
+		for target in $$targets; do test -x "$(BUILD_DIR)/$$target"; done; \
+		mkdir -p "$(DESTDIR)$(INSTALL_PREFIX)/bin"; \
+		for target in $$targets; do install -m 755 "$(BUILD_DIR)/$$target" "$(DESTDIR)$(INSTALL_PREFIX)/bin/$$target"; done
 	@echo "$(GREEN)[SUCCESS]$(NC) Installation complete"
-	@echo "$(BLUE)[INFO]$(NC) You may need to run: sudo ldconfig"
 endif
 
 # Generate documentation
 .PHONY: doc
-doc: build
+doc: configure
 	@echo "$(BLUE)[INFO]$(NC) Generating documentation..."
-	@cd $(BUILD_DIR) && make doc
+	@$(CRYSTAL) docs --error-trace --output="$(DOC_DIR)"
 	@echo "$(GREEN)[SUCCESS]$(NC) Documentation generated"
 
 # Create package
@@ -220,7 +221,7 @@ coverage: build test
 .PHONY: deps
 deps:
 	@echo "$(BLUE)[INFO]$(NC) Installing system dependencies..."
-	@./scripts/build-monorepo.sh --setup-only
+	@$(SHARDS) install --frozen
 
 # Setup Python environment
 .PHONY: python-env
@@ -247,21 +248,30 @@ rust-env:
 
 # Run specific component tests
 .PHONY: test-%
-test-%: build
+test-%: configure
+ifeq ($(SKIP_TESTS),true)
+	@echo "$(YELLOW)[WARNING]$(NC) Skipping tests as requested"
+else
 	@echo "$(BLUE)[INFO]$(NC) Running tests for $*..."
-	@cd $(BUILD_DIR) && ctest --output-on-failure -R $*
+	@$(CRYSTAL) spec --error-trace "spec/$*"
+endif
 
 # Build specific component
 .PHONY: build-%
 build-%: configure
 	@echo "$(BLUE)[INFO]$(NC) Building $*..."
-	@cd $(BUILD_DIR) && make $* -j$(JOBS)
+	@SHARDS_BIN_PATH="$(BUILD_DIR)" $(SHARDS) build "$(SHARD_COMPONENT)" --frozen $(CRYSTAL_BUILD_FLAGS)
 
 # Install specific component
 .PHONY: install-%
 install-%: build-%
+ifeq ($(SKIP_INSTALL),true)
+	@echo "$(YELLOW)[WARNING]$(NC) Skipping installation as requested"
+else
 	@echo "$(BLUE)[INFO]$(NC) Installing $*..."
-	@cd $(BUILD_DIR) && make install
+	@mkdir -p "$(DESTDIR)$(INSTALL_PREFIX)/bin"
+	@install -m 755 "$(BUILD_DIR)/$(SHARD_COMPONENT)" "$(DESTDIR)$(INSTALL_PREFIX)/bin/$(SHARD_COMPONENT)"
+endif
 
 # Show build status
 .PHONY: status
