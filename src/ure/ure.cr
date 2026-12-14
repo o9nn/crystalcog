@@ -167,8 +167,9 @@ module URE
 
     # For a rule that does not declare the shape of its conclusion: the
     # premises from which it would conclude `goal`, each list ready for
-    # `apply`. `prove` proves a goal the rule needs and returns the atoms
-    # it found for it. nil: the rule cannot say.
+    # `apply`. `prove` asks for a goal the rule needs and returns the atoms
+    # found for it so far; the rule is run again as more are found, so it
+    # should say each time what those atoms give. nil: the rule cannot say.
     def premises_for(goal : AtomSpace::Atom, atomspace : AtomSpace::AtomSpace,
                      prove : AtomSpace::Atom -> Array(AtomSpace::Atom)) : Array(Array(AtomSpace::Atom))?
       nil
@@ -1006,154 +1007,331 @@ module URE
       add_rule(InheritanceTransitivityRule.new)
     end
 
-    # Rule expansions one proof search may make.
-    PROOF_BUDGET = 5_000
+    # Steps one proof search may take: a goal opened, a rule read again,
+    # an answer taken in or passed on.
+    PROOF_BUDGET = 50_000
+
+    # What a proof costs. First the uncertainty its conclusion can carry at
+    # worst, 1/w: by the evidence rule a conclusion's 1/w is Σ(∂f/∂sᵢ)²/wᵢ
+    # over its premises, and where each slope is within 1, as for products,
+    # minima and noisy-or, that is at most the sum of the premises' own.
+    # So a proof's worst case is the sum over the facts at its leaves.
+    # Then, between proofs alike in that, the rule steps it takes.
+    alias Cost = {Float64, Int32}
+
+    NO_COST = {0.0, 0}
+    STEP    = {0.0, 1}
+
+    # A goal of the search, shared by everything that wants it: goals that
+    # differ only in the names of their variables are one goal. Its answers
+    # are kept in the order they were taken in, which is cheapest first.
+    private class Goal
+      getter id : Int32
+      getter atom : AtomSpace::Atom
+      getter ground : Bool
+      property depth : Int32
+      # The least cost of what has asked for it so far.
+      property asked : Cost
+      property opened = false
+      getter answers = [] of {AtomSpace::Atom, Cost}
+      getter answered = Set(AtomSpace::Handle).new
+      getter waiting = [] of Waiting
+      # Rules that read this goal's answers on behalf of another goal:
+      # {that goal's id, the rule's index}.
+      getter readers = Set({Int32, Int32}).new
+
+      def initialize(@id, @atom, @depth, @asked)
+        @ground = Unifier.ground?(@atom)
+      end
+
+      def done? : Bool
+        @ground && !@answers.empty?
+      end
+    end
+
+    # A rule applied for a goal, its premises proved up to `index` and
+    # waiting on the goal of the next: what it has taken so far, under
+    # which bindings, and the cost of that.
+    private record Waiting, goal : Goal, rule : Int32, premises : Array(AtomSpace::Atom), index : Int32,
+      wanted : AtomSpace::Atom, bindings : Bindings, atoms : Array(AtomSpace::Atom), cost : Cost, height : Int32
+
+    private enum Kind
+      # An answer comes to a goal.
+      Answer
+      # An answer of the goal it waits on reaches a rule application.
+      Pass
+      # A goal's rules are tried.
+      Open
+      # A rule that reads other goals' answers is run again.
+      Reread
+    end
+
+    private record Task, kind : Kind, goal : Goal, atom : AtomSpace::Atom? = nil,
+      waiting : Waiting? = nil, rule : Int32 = -1, cost : Cost = NO_COST
+
+    # The tasks of a search, cheapest first; between tasks alike in cost,
+    # answers before passing them on before opening goals, and otherwise
+    # in the order they came.
+    private class Agenda
+      @heap = [] of { {Float64, Int32, Int32, Int64}, Task }
+      @count = 0_i64
+
+      def push(priority : Cost, task : Task) : Nil
+        @heap << { {priority[0], priority[1], task.kind.value, @count += 1}, task }
+        child = @heap.size - 1
+        while child > 0
+          parent = (child - 1) // 2
+          break if @heap[parent][0] <= @heap[child][0]
+          @heap.swap(parent, child)
+          child = parent
+        end
+      end
+
+      def pop? : Task?
+        return nil if @heap.empty?
+        top = @heap[0][1]
+        last = @heap.pop
+        unless @heap.empty?
+          @heap[0] = last
+          parent = 0
+          loop do
+            least = parent
+            {2 * parent + 1, 2 * parent + 2}.each do |child|
+              least = child if child < @heap.size && @heap[child][0] < @heap[least][0]
+            end
+            break if least == parent
+            @heap.swap(parent, least)
+            parent = least
+          end
+        end
+        top
+      end
+    end
 
     # Prove a goal from the AtomSpace with the rules that declare
-    # patterns, working back from the goal: a rule is tried when its
-    # conclusion unifies with the goal, and its premises become goals in
-    # turn. The goal may contain variables. Every conclusion reached on
-    # the way is added to the AtomSpace by the rule that draws it.
+    # patterns, or that say which premises would give a goal, working back
+    # from the goal: a rule is tried when its conclusion unifies with the
+    # goal, and its premises become goals in turn. The goal may contain
+    # variables. Every conclusion reached on the way is added to the
+    # AtomSpace by the rule that draws it.
     #
-    # Returns one entry per proof found: the atom proved and the values
-    # of the goal's variables. A goal that is in the AtomSpace already is
-    # its own proof.
+    # The search is best-first over the whole tree of goals, not into one
+    # branch at a time: whatever step is cheapest, counting what the proof
+    # it serves has taken all the way up to the goal, is taken next. The
+    # cost of a step only grows along a proof, so the first proof of the
+    # goal that is found is a cheapest one, and the rest come in order of
+    # cost. A goal that recurs, as under a recursive rule, is one goal with
+    # its answers passed to everything that waits on it, then and later,
+    # so recursion needs no special care.
+    #
+    # Returns one entry per proof found, cheapest first: the atom proved
+    # and the values of the goal's variables. A goal without variables
+    # that is in the AtomSpace already is its own proof.
     def prove(goal : AtomSpace::Atom) : Array({AtomSpace::Atom, Bindings})
-      @expansions = 0
-      @worked_on.clear
-      names = Unifier.variables(goal)
+      @goals = {} of String => Goal
+      @goals_by_id = [] of Goal
+      @goals_by_type = {} of AtomSpace::AtomType => Array(Goal)
+      @agenda = Agenda.new
+      @rereads = Set({Int32, Int32}).new
+      @costs = {} of AtomSpace::Handle => Cost
+      @heights = {} of AtomSpace::Handle => Int32
+      @steps = 0
 
-      # A goal that waited on one being worked on further up was answered
-      # from what was known then. So the search is run again for as long
-      # as it concludes something new; a goal nothing new has been
-      # concluded since is not gone into again, which keeps a pass short.
-      proofs = [] of {AtomSpace::Atom, Bindings}
-      loop do
-        size_before = @atomspace.size
-        proofs = solve(goal, Bindings.new, 0, [] of String)
-        break if @atomspace.size == size_before || @expansions >= PROOF_BUDGET
+      root = goal_for(goal, 0, NO_COST)
+      agenda = @agenda.not_nil!
+      while @steps < PROOF_BUDGET && !root.done?
+        task = agenda.pop? || break
+        @steps += 1
+        run(task)
       end
-      proofs.map do |(atom, bindings)|
+
+      names = Unifier.variables(goal)
+      root.answers.compact_map do |(atom, _)|
+        bindings = Unifier.unify(goal, atom) || next
         {atom, names.to_h { |name| {name, Unifier.resolve(bindings[name], bindings)} }}
       end
     end
 
-    @expansions = 0
+    @steps = 0
     @renamings = 0
-    # Goals this search has worked on, by shape: how large the AtomSpace
-    # was before the last pass over them, and how deep they were. While
-    # nothing has been concluded since, in that pass or after it, working
-    # on one again no nearer the top would find what is known already.
-    @worked_on = {} of String => {UInt64, Int32}
+    @goals : Hash(String, Goal)?
+    @goals_by_id : Array(Goal)?
+    @goals_by_type : Hash(AtomSpace::AtomType, Array(Goal))?
+    @agenda : Agenda?
+    @rereads : Set({Int32, Int32})?
+    # The cost of the cheapest proof found in this search of each atom.
+    @costs : Hash(AtomSpace::Handle, Cost)?
+    # How many rules high the lowest proof found in this search of each
+    # atom stands. No proof is taken higher than the depth limit, so that
+    # a rule that builds ever larger atoms out of its own conclusions
+    # stops there.
+    @heights : Hash(AtomSpace::Handle, Int32)?
     # What each rule concluded from which premises, so that proving the
     # same thing twice does not count its evidence twice.
     @concluded = {} of {Int32, Array(AtomSpace::Handle)} => AtomSpace::Atom
 
-    # Proofs of `goal` under `bindings`: the atom and the bindings extended.
-    private def solve(goal : AtomSpace::Atom, bindings : Bindings, depth : Int32,
-                      path : Array(String)) : Array({AtomSpace::Atom, Bindings})
-      goal = Unifier.resolve(goal, bindings)
-      proofs = [] of {AtomSpace::Atom, Bindings}
-      proved = Set(AtomSpace::Handle).new
-      known(goal, bindings, proofs, proved)
-
-      # A goal without variables is one atom: once that is known, there is
-      # nothing further to find.
-      ground = Unifier.ground?(goal)
-      return proofs if ground && !proofs.empty?
-      return proofs if depth >= @max_depth
-
-      # A goal of the same shape further up is already being worked on;
-      # going into it again would never end. What is known so far counts.
-      shape = shape_of(goal)
-      return proofs if path.includes?(shape)
-      if before = @worked_on[shape]?
-        return proofs if before[0] == @atomspace.size.to_u64 && before[1] <= depth
-      end
-
-      path << shape
-      # A rule whose premise is this goal's own shape, as a recursive rule
-      # has, is answered there from what is known so far. So the rules are
-      # gone through again for as long as a pass concludes something new.
-      size_before = @atomspace.size
-      loop do
-        size_before = @atomspace.size
-        @rules.each_with_index do |rule, index|
-          break if @expansions >= PROOF_BUDGET
-          # A rule without a shape for its conclusion may still say which
-          # premises would give the goal.
-          below = ->(wanted : AtomSpace::Atom) { solve(wanted, Bindings.new, depth + 1, path).map(&.[0]) }
-          if candidates = rule.premises_for(goal, @atomspace, below)
-            @expansions += 1
-            candidates.each do |atoms|
-              key = {index, atoms.map(&.handle)}
-              conclusion = @concluded[key]? || begin
-                drawn = rule.apply(atoms, @atomspace) || next
-                @concluded[key] = drawn
-              end
-              extended = Unifier.unify(goal, conclusion, bindings) || next
-              proofs << {conclusion, extended} if proved.add?(conclusion.handle)
-            end
-            break if ground && !proofs.empty?
-            next
-          end
-
-          patterns = rule.premise_patterns || next
-          concluded = rule.conclusion_pattern || next
-          next unless concluded.type == goal.type
-          @expansions += 1
-
-          # The rule's variables are its own.
-          suffix = "~#{@renamings += 1}"
-          start = Unifier.unify(Unifier.rename(concluded, suffix), goal, bindings) || next
-          premises = patterns.map { |pattern| Unifier.rename(pattern, suffix) }
-
-          solve_all(premises, 0, start, [] of AtomSpace::Atom, depth + 1, path) do |atoms|
-            next if atoms.uniq(&.handle).size < atoms.size
-            key = {index, atoms.map(&.handle)}
-            conclusion = @concluded[key]? || begin
-              drawn = rule.apply(atoms, @atomspace) || next
-              @concluded[key] = drawn
-            end
-            extended = Unifier.unify(goal, conclusion, bindings) || next
-            proofs << {conclusion, extended} if proved.add?(conclusion.handle)
-          end
-          break if ground && !proofs.empty?
+    private def run(task : Task) : Nil
+      goal = task.goal
+      case task.kind
+      in .answer?
+        atom = task.atom.not_nil!
+        return unless goal.answered.add?(atom.handle)
+        goal.answers << {atom, task.cost}
+        goal.waiting.each { |waiting| pass(waiting, atom, task.cost) }
+        goal.readers.each do |(id, rule)|
+          next unless @rereads.not_nil!.add?({id, rule})
+          reader = @goals_by_id.not_nil![id]
+          schedule(Task.new(Kind::Reread, reader, rule: rule), add(reader.asked, task.cost))
         end
-        break if ground && !proofs.empty?
-        break if @atomspace.size == size_before || @expansions >= PROOF_BUDGET
-      end
-      path.pop
-      # The size before the last pass: one that concluded nothing.
-      @worked_on[shape] = {size_before.to_u64, depth}
-
-      # What was concluded on the way for other goals may answer this one too.
-      known(goal, bindings, proofs, proved)
-      proofs
-    end
-
-    # The atoms of the AtomSpace that are the goal, added to `proofs`.
-    private def known(goal : AtomSpace::Atom, bindings : Bindings, proofs : Array({AtomSpace::Atom, Bindings}),
-                      proved : Set(AtomSpace::Handle)) : Nil
-      RuleMatcher.candidates(goal, @atomspace).each do |atom|
-        next if proved.includes?(atom.handle)
-        next unless Unifier.ground?(atom)
-        extended = Unifier.unify(goal, atom, bindings) || next
-        proofs << {atom, extended} if proved.add?(atom.handle)
+      in .pass?
+        waiting = task.waiting.not_nil!
+        return if waiting.goal.done?
+        bindings = Unifier.unify(waiting.wanted, task.atom.not_nil!, waiting.bindings) || return
+        atom = task.atom.not_nil!
+        advance(waiting.goal, waiting.rule, waiting.premises, waiting.index + 1, bindings,
+          waiting.atoms + [atom], add(waiting.cost, task.cost), {waiting.height, height_of(atom)}.max)
+      in .open?
+        return if goal.opened || goal.done? || goal.depth >= @max_depth
+        goal.opened = true
+        @rules.each_with_index { |rule, index| open(goal, rule, index) }
+      in .reread?
+        @rereads.not_nil!.delete({goal.id, task.rule})
+        read(goal, @rules[task.rule], task.rule) unless goal.done?
       end
     end
 
-    # Each way of proving the premises from `index` on, one after another.
-    private def solve_all(premises : Array(AtomSpace::Atom), index : Int32, bindings : Bindings,
-                          atoms : Array(AtomSpace::Atom), depth : Int32, path : Array(String),
-                          &block : Array(AtomSpace::Atom) ->) : Nil
+    # Puts a task on the agenda, unless the search has no agenda.
+    private def schedule(task : Task, priority : Cost) : Nil
+      @agenda.not_nil!.push(priority, task)
+    end
+
+    # The goal for `atom`, made when nothing has asked for it before: what
+    # the AtomSpace has for it comes to it as answers, and unless it is a
+    # fact already, its rules are to be tried. `asked` is the cost of what
+    # asks for it.
+    private def goal_for(atom : AtomSpace::Atom, depth : Int32, asked : Cost) : Goal
+      shape = shape_of(atom)
+      goals = @goals.not_nil!
+      if goal = goals[shape]?
+        # Asked for again by something cheaper or nearer the top: its rules
+        # are tried sooner, or tried at all.
+        if !goal.opened && (asked < goal.asked || depth < goal.depth)
+          goal.asked = asked if asked < goal.asked
+          goal.depth = depth if depth < goal.depth
+          schedule(Task.new(Kind::Open, goal), goal.asked)
+        end
+        return goal
+      end
+
+      goal = Goal.new(@goals_by_id.not_nil!.size, atom, depth, asked)
+      goals[shape] = goal
+      @goals_by_id.not_nil! << goal
+      (@goals_by_type.not_nil![atom.type] ||= [] of Goal) << goal
+
+      known = RuleMatcher.candidates(atom, @atomspace).select do |fact|
+        Unifier.ground?(fact) && Unifier.unifiable?(atom, fact)
+      end
+      known.each { |fact| schedule(Task.new(Kind::Answer, goal, fact, cost: cost_of(fact)), cost_of(fact)) }
+      schedule(Task.new(Kind::Open, goal), asked) unless goal.ground && !known.empty?
+      goal
+    end
+
+    # Tries a rule for a goal.
+    private def open(goal : Goal, rule : Rule, index : Int32) : Nil
+      # A rule without a shape for its conclusion may still say which
+      # premises would give the goal.
+      return if read(goal, rule, index)
+
+      patterns = rule.premise_patterns || return
+      concluded = rule.conclusion_pattern || return
+      return unless concluded.type == goal.atom.type
+
+      # The rule's variables are its own.
+      suffix = "~#{@renamings += 1}"
+      start = Unifier.unify(Unifier.rename(concluded, suffix), goal.atom) || return
+      premises = patterns.map { |pattern| Unifier.rename(pattern, suffix) }
+      advance(goal, index, premises, 0, start, Array(AtomSpace::Atom).new, NO_COST, 0)
+    end
+
+    # Runs a rule that says which premises give a goal. The goals it proves
+    # on the way are asked for, and what they have found so far is what it
+    # gets; each answer they take in later runs it again. False when the
+    # rule cannot say.
+    private def read(goal : Goal, rule : Rule, index : Int32) : Bool
+      below = ->(wanted : AtomSpace::Atom) do
+        premise = goal_for(wanted, goal.depth + 1, goal.asked)
+        premise.readers << {goal.id, index}
+        premise.answers.map(&.[0])
+      end
+      candidates = rule.premises_for(goal.atom, @atomspace, below) || return false
+      candidates.each do |atoms|
+        cost = atoms.reduce(STEP) { |sum, atom| add(sum, cost_of(atom)) }
+        conclude(index, atoms, cost, (atoms.max_of? { |atom| height_of(atom) } || 0) + 1)
+      end
+      true
+    end
+
+    # Passes an answer of the goal it waits on to a rule application.
+    private def pass(waiting : Waiting, atom : AtomSpace::Atom, cost : Cost) : Nil
+      schedule(Task.new(Kind::Pass, waiting.goal, atom, waiting, cost: cost),
+        add(add(waiting.goal.asked, waiting.cost), cost))
+    end
+
+    # A rule application for `goal` with its premises proved up to
+    # `index`: it concludes once all are, and otherwise waits on the goal
+    # of the next.
+    private def advance(goal : Goal, rule : Int32, premises : Array(AtomSpace::Atom), index : Int32,
+                        bindings : Bindings, atoms : Array(AtomSpace::Atom), cost : Cost, height : Int32) : Nil
       if index == premises.size
-        block.call(atoms)
+        return if atoms.uniq(&.handle).size < atoms.size
+        conclude(rule, atoms, add(cost, STEP), height + 1)
         return
       end
-      solve(premises[index], bindings, depth, path).each do |(atom, extended)|
-        solve_all(premises, index + 1, extended, atoms + [atom], depth, path, &block)
+      wanted = Unifier.resolve(premises[index], bindings)
+      premise = goal_for(wanted, goal.depth + 1, add(goal.asked, cost))
+      waiting = Waiting.new(goal, rule, premises, index, wanted, bindings, atoms, cost, height)
+      premise.waiting << waiting
+      premise.answers.each { |(atom, answer_cost)| pass(waiting, atom, answer_cost) }
+    end
+
+    # Applies a rule to premises it has, once for each set of them, and
+    # offers the conclusion to every goal it is an answer to.
+    private def conclude(rule : Int32, atoms : Array(AtomSpace::Atom), cost : Cost, height : Int32) : Nil
+      return if height > @max_depth
+      key = {rule, atoms.map(&.handle)}
+      conclusion = @concluded[key]? || begin
+        drawn = @rules[rule].apply(atoms, @atomspace) || return
+        @concluded[key] = drawn
       end
+      return unless Unifier.ground?(conclusion)
+      costs = @costs.not_nil!
+      if before = costs[conclusion.handle]?
+        cost = before if before < cost
+      end
+      costs[conclusion.handle] = cost
+      heights = @heights.not_nil!
+      heights[conclusion.handle] = {height, heights[conclusion.handle]? || height}.min
+      (@goals_by_type.not_nil![conclusion.type]? || return).each do |goal|
+        next if goal.answered.includes?(conclusion.handle)
+        next unless Unifier.unifiable?(goal.atom, conclusion)
+        schedule(Task.new(Kind::Answer, goal, conclusion, cost: cost), cost)
+      end
+    end
+
+    # What a fact costs a proof: what proving it in this search cost, or
+    # for one the search did not prove, the uncertainty it carries.
+    private def cost_of(atom : AtomSpace::Atom) : Cost
+      @costs.not_nil![atom.handle]? || {1.0 / AtomSpace::Evidence.weight(atom.truth_value), 0}
+    end
+
+    # How many rules high a fact's proof stands: none for one the search
+    # did not prove.
+    private def height_of(atom : AtomSpace::Atom) : Int32
+      @heights.not_nil![atom.handle]? || 0
+    end
+
+    private def add(a : Cost, b : Cost) : Cost
+      {a[0] + b[0], a[1] + b[1]}
     end
 
     # A goal with its variables numbered by first appearance, so that two
